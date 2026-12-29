@@ -1,9 +1,61 @@
 import type { ParsedScene } from "./types";
 
-const SCRIPT_HEADING =
-  /^(?:\.(?!\.))?(?:INT\.\/EXT\.|INT\/EXT\.|INT\.\s*\/\s*EXT\.|I\/E\.|INT\.|EXT\.|EST\.)\s+\S/i;
+const INT_EXT = String.raw`(?:INT\.?\s*\/\s*EXT|EXT\.?\s*\/\s*INT|I\/E|INT|EXT|EST)`;
+const DOTTED = new RegExp(String.raw`^${INT_EXT}\.\s*\S`, "i");
+const UNDOTTED = new RegExp(String.raw`^${INT_EXT}\s+\S`);
+/** Shooting scripts print the scene number in the margin: "12A INT. HOUSE - DAY 12A". */
+const LEADING_NUMBER = /^([A-Z]{0,2}\d{1,4}[A-Z]{0,3})[.)]?\s+(?=\S)/;
+/** Fountain writes it at the end: "INT. HOUSE - DAY #12A#". */
+const FOUNTAIN_NUMBER = /\s*#([^#\s]+)#\s*$/;
+const FORCED_HEADING = /^\.(?=[A-Z])/;
+/** Act breaks are often forced headings too, but they are not scenes. */
+const ACT_BREAK =
+  /^(END( OF)? )?(TEASER|TAG|COLD OPEN|PROLOGUE|EPILOGUE|ACT [A-Z0-9]+|EPISODE|SHOW)$|^THE END$/;
 
 const MARKDOWN_HEADING = /^##\s+(.+)$/;
+const TITLE_PAGE_KEY =
+  /^(title|credit|authors?|source|notes|draft date|date|contact|copyright|revision|format|episode)\s*:/i;
+const TRANSITION = /^(FADE IN|FADE OUT|CUT TO|DISSOLVE TO|SMASH CUT TO)\b.*$/i;
+
+/** Scene 0 holds a cold open or anything else written before the first heading. */
+export const OPENING_SCENE = 0;
+
+export function parseSceneHeading(line: string): string | null {
+  let text = line.trim();
+  let printed: string | null = null;
+
+  const fountain = text.match(FOUNTAIN_NUMBER);
+  if (fountain) {
+    printed = fountain[1];
+    text = text.replace(FOUNTAIN_NUMBER, "");
+  }
+
+  if (FORCED_HEADING.test(text) && text === text.toUpperCase()) {
+    const heading = text.slice(1).trim();
+    const isScene = !ACT_BREAK.test(heading) && !heading.endsWith(".");
+    return isScene ? label(heading, printed) : null;
+  }
+
+  const leading = text.match(LEADING_NUMBER);
+  if (leading) {
+    const rest = text.slice(leading[0].length);
+    if (isIntExt(rest)) {
+      const number = leading[1];
+      const trailing = new RegExp(String.raw`\s+${number}\.?$`);
+      return label(rest.replace(trailing, ""), number);
+    }
+  }
+  return isIntExt(text) ? label(text, printed) : null;
+}
+
+function isIntExt(text: string): boolean {
+  return DOTTED.test(text) || (UNDOTTED.test(text) && text === text.toUpperCase());
+}
+
+function label(heading: string, printed: string | null): string {
+  const clean = heading.replace(/\s+/g, " ").trim();
+  return printed ? `#${printed} ${clean}` : clean;
+}
 
 export function detectKind(
   filename: string | null,
@@ -14,10 +66,9 @@ export function detectKind(
   if (lower.endsWith(".fountain")) return "script";
 
   const lines = text.split(/\r?\n/);
-  const scriptHeadings = lines.filter((line) => SCRIPT_HEADING.test(line.trim())).length;
-  const mdHeadings = lines.filter((line) => MARKDOWN_HEADING.test(line.trim())).length;
-  if (mdHeadings > 0 && scriptHeadings === 0) return "canon";
-  return "script";
+  const hasScriptHeading = lines.some((line) => parseSceneHeading(line));
+  const hasMdHeading = lines.some((line) => MARKDOWN_HEADING.test(line.trim()));
+  return hasMdHeading && !hasScriptHeading ? "canon" : "script";
 }
 
 export function splitDocument(
@@ -30,85 +81,73 @@ export function splitDocument(
     : splitScript(text, fallbackHeading);
 }
 
-function splitScript(text: string, fallbackHeading: string): ParsedScene[] {
-  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
-  const scenes: ParsedScene[] = [];
-  let current: { heading: string; lines: string[] } | null = null;
+type Section = { heading: string; lines: string[] };
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (SCRIPT_HEADING.test(trimmed)) {
-      if (current) scenes.push(toScene(scenes.length + 1, current));
-      current = { heading: cleanHeading(trimmed), lines: [line] };
-      continue;
-    }
-    if (current) current.lines.push(line);
+function splitSections(
+  text: string,
+  headingOf: (line: string) => string | null,
+): { preamble: string[]; sections: Section[] } {
+  const preamble: string[] = [];
+  const sections: Section[] = [];
+  for (const line of text.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    const heading = headingOf(line);
+    if (heading) sections.push({ heading, lines: [line] });
+    else if (sections.length > 0) sections[sections.length - 1].lines.push(line);
+    else preamble.push(line);
   }
-  if (current) scenes.push(toScene(scenes.length + 1, current));
+  return { preamble, sections };
+}
 
-  if (scenes.length === 0) {
-    return [
-      {
-        sceneNumber: 1,
-        heading: fallbackHeading,
-        content: text.trim(),
-      },
-    ];
+function splitScript(text: string, fallbackHeading: string): ParsedScene[] {
+  const { preamble, sections } = splitSections(text, parseSceneHeading);
+  if (sections.length === 0) return [wholeText(text, fallbackHeading)];
+
+  const scenes = sections.map(toScene);
+  const opening = openingText(preamble);
+  if (opening) {
+    scenes.unshift({
+      sceneNumber: OPENING_SCENE,
+      heading: "Opening (before the first scene heading)",
+      content: opening,
+    });
   }
   return scenes;
 }
 
 function splitCanon(text: string, fallbackHeading: string): ParsedScene[] {
-  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
-  const scenes: ParsedScene[] = [];
-  let current: { heading: string; lines: string[] } | null = null;
-  const preamble: string[] = [];
-
-  for (const line of lines) {
-    const match = line.trim().match(MARKDOWN_HEADING);
-    if (match) {
-      if (current) scenes.push(toScene(scenes.length + 1, current));
-      current = { heading: match[1].trim(), lines: [line] };
-      continue;
-    }
-    if (current) current.lines.push(line);
-    else preamble.push(line);
-  }
-  if (current) scenes.push(toScene(scenes.length + 1, current));
-
-  if (scenes.length === 0) {
-    return [
-      {
-        sceneNumber: 1,
-        heading: fallbackHeading,
-        content: text.trim(),
-      },
-    ];
-  }
-
+  const { preamble, sections } = splitSections(
+    text,
+    (line) => line.trim().match(MARKDOWN_HEADING)?.[1].trim() ?? null,
+  );
+  if (sections.length === 0) return [wholeText(text, fallbackHeading)];
   if (preamble.join("").trim()) {
-    scenes.unshift({
-      sceneNumber: 1,
-      heading: fallbackHeading,
-      content: preamble.join("\n").trim(),
-    });
-    return scenes.map((scene, index) => ({ ...scene, sceneNumber: index + 1 }));
+    sections.unshift({ heading: fallbackHeading, lines: preamble });
   }
-
-  return scenes;
+  return sections.map(toScene);
 }
 
-function toScene(
-  sceneNumber: number,
-  current: { heading: string; lines: string[] },
-): ParsedScene {
+function openingText(preamble: string[]): string | null {
+  let lines = preamble;
+  const first = lines.findIndex((line) => line.trim());
+  if (first >= 0 && TITLE_PAGE_KEY.test(lines[first].trim())) {
+    const end = lines.findIndex((line, index) => index > first && !line.trim());
+    lines = end === -1 ? [] : lines.slice(end);
+  }
+  const body = lines.filter((line) => !TRANSITION.test(line.trim()));
+  // Short lines alone are a title page; real action or dialogue runs longer.
+  return body.some((line) => line.trim().length >= 40)
+    ? body.join("\n").trim()
+    : null;
+}
+
+function wholeText(text: string, heading: string): ParsedScene {
+  return { sceneNumber: 1, heading, content: text.trim() };
+}
+
+function toScene(section: Section, index: number): ParsedScene {
   return {
-    sceneNumber,
-    heading: current.heading,
-    content: current.lines.join("\n").trim(),
+    sceneNumber: index + 1,
+    heading: section.heading,
+    content: section.lines.join("\n").trim(),
   };
-}
-
-function cleanHeading(heading: string): string {
-  return heading.replace(/^\./, "").replace(/\s+/g, " ").trim();
 }

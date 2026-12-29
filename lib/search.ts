@@ -1,114 +1,131 @@
 import { embedQuery } from "./ai";
 import {
+  byStoryOrder,
+  listEdgesForEntity,
   listEntities,
-  listEdgesForEntities,
   listScenes,
-  searchEdgesByKeyword,
+  searchEdges,
   searchScenesFts,
-  type EdgeWithEntity,
+  type Scope,
 } from "./db";
-import type { EntityRow, SceneRow, SourceCard } from "./types";
+import { containsPhrase, detectEntities, keywords } from "./names";
+import type { EdgeRow, SceneRow } from "./types";
 
-export type Retrieval = {
-  entities: EntityRow[];
-  edges: EdgeWithEntity[];
-  scenes: SceneRow[];
-  sources: SourceCard[];
-};
+const MAX_FACTS = 160;
+const MAX_SCENES = 8;
+const MAX_DRAFT_CHARS = 60_000;
 
-export async function retrieveEvidence(question: string): Promise<Retrieval> {
-  const entities = detectEntities(question, listEntities());
-  let edges = listEdgesForEntities(entities.map((entity) => entity.id));
-  if (edges.length === 0) {
-    edges = searchEdgesByKeyword(question, 16);
+export type Evidence = { edges: EdgeRow[]; scenes: SceneRow[] };
+
+export async function retrieveEvidence(
+  question: string,
+  scope: Scope,
+): Promise<Evidence> {
+  const entities = detectEntities(question, listEntities(scope.projectIds));
+  const facts = new Map<number, EdgeRow>();
+  for (const entity of entities) {
+    for (const edge of listEdgesForEntity(entity, scope)) facts.set(edge.id, edge);
   }
+  for (const edge of searchEdges(question, scope)) facts.set(edge.id, edge);
 
-  const ftsScenes = searchScenesFts(question, 8);
-  const vectorScenes = await searchScenesByVector(question, 8);
-  const scenes = mergeScenes(ftsScenes, vectorScenes, 6);
-
-  const sources = scenesToSources(scenes, edges);
-  return { entities, edges, scenes, sources };
+  const byKeyword = searchScenesFts(question, scope, MAX_SCENES);
+  const byMeaning = await searchScenesByVector(question, scope, MAX_SCENES);
+  const scenes = new Map(
+    [
+      ...mergeScenes(byKeyword, byMeaning, MAX_SCENES),
+      ...(scope.allDrafts ? changedScenes(question, scope) : []),
+    ].map((scene) => [scene.id, scene]),
+  );
+  return {
+    edges: pickFacts(question, [...facts.values()]),
+    scenes: [...scenes.values()].sort(byStoryOrder),
+  };
 }
 
-export function detectEntities(question: string, entities: EntityRow[]): EntityRow[] {
-  const haystack = question.toLowerCase();
-  return entities.filter((entity) => {
-    const name = entity.name.toLowerCase();
-    if (name.length < 2) return false;
-    if (haystack.includes(name)) return true;
-    const parts = name.split(/\s+/).filter((part) => part.length > 2);
-    return parts.some((part) => haystack.includes(part));
+/** Scenes that are not word-for-word the same in every draft of their episode. */
+function changedScenes(question: string, scope: Scope): SceneRow[] {
+  const episodes = new Map<string, SceneRow[]>();
+  for (const scene of listScenes(scope)) {
+    const key = `${scene.project_id}|${scene.episode_label.toLowerCase()}`;
+    episodes.set(key, [...(episodes.get(key) ?? []), scene]);
+  }
+  const redrafted = [...episodes.values()].filter(
+    (scenes) => new Set(scenes.map((scene) => scene.draft)).size > 1,
+  );
+  const named = redrafted.filter((scenes) => namesEpisode(question, scenes[0].episode_label));
+
+  const changed = (named.length > 0 ? named : redrafted).flatMap((scenes) => {
+    const drafts = new Set(scenes.map((scene) => scene.draft)).size;
+    const seenIn = new Map<string, Set<number>>();
+    for (const scene of scenes) {
+      seenIn.set(scene.content, (seenIn.get(scene.content) ?? new Set()).add(scene.draft));
+    }
+    return scenes.filter((scene) => seenIn.get(scene.content)?.size !== drafts);
   });
+
+  // Newest drafts and earliest scenes first, so a cut-off keeps matching scenes together.
+  let used = 0;
+  return changed
+    .sort((a, b) => a.scene_number - b.scene_number || b.draft - a.draft)
+    .filter((scene) => (used += scene.content.length) <= MAX_DRAFT_CHARS);
+}
+
+/** "Episode 1" and "S01E01" both name the label S01E01. */
+export function namesEpisode(question: string, label: string): boolean {
+  if (containsPhrase(question, label)) return true;
+  const asked = question.match(/\b(?:episode|ep)\.?\s*(\d+)/i);
+  const own = label.match(/(?:episode|ep|e)\.?\s*(\d+)$/i);
+  return Boolean(asked && own && Number(asked[1]) === Number(own[1]));
+}
+
+/** Keeps the most relevant facts when there are too many, in story order. */
+function pickFacts(question: string, edges: EdgeRow[]): EdgeRow[] {
+  if (edges.length > MAX_FACTS) {
+    const words = keywords(question);
+    const score = (edge: EdgeRow) => {
+      const text = `${edge.entity_name} ${edge.target_text} ${edge.quote ?? ""} ${edge.scene_heading}`;
+      return words.filter((word) => containsPhrase(text, word)).length;
+    };
+    edges = edges
+      .map((edge) => ({ edge, score: score(edge) }))
+      .sort((a, b) => b.score - a.score || byStoryOrder(b.edge, a.edge))
+      .slice(0, MAX_FACTS)
+      .map((item) => item.edge);
+  }
+  return edges.sort(byStoryOrder);
 }
 
 async function searchScenesByVector(
   question: string,
+  scope: Scope,
   limit: number,
 ): Promise<SceneRow[]> {
   const queryVec = await embedQuery(question);
   if (!queryVec) return [];
-  const scored = listScenes()
-    .map((scene) => {
-      if (!scene.embedding_json) return null;
-      try {
-        const embedding = JSON.parse(scene.embedding_json) as number[];
-        return { scene, score: cosine(queryVec, embedding) };
-      } catch {
-        return null;
-      }
+  return listScenes(scope)
+    .flatMap((scene) => {
+      if (!scene.embedding_json) return [];
+      const embedding = JSON.parse(scene.embedding_json) as number[];
+      return [{ scene, score: cosine(queryVec, embedding) }];
     })
-    .filter((item): item is { scene: SceneRow; score: number } => item !== null)
     .sort((a, b) => b.score - a.score)
-    .slice(0, limit);
-  return scored.map((item) => item.scene);
-}
-
-function mergeScenes(a: SceneRow[], b: SceneRow[], limit: number): SceneRow[] {
-  const scores = new Map<number, { scene: SceneRow; score: number }>();
-  const add = (scenes: SceneRow[]) => {
-    scenes.forEach((scene, index) => {
-      const current = scores.get(scene.id);
-      const rankScore = 1 / (index + 1);
-      if (current) current.score += rankScore;
-      else scores.set(scene.id, { scene, score: rankScore });
-    });
-  };
-  add(a);
-  add(b);
-  return [...scores.values()]
-    .sort((x, y) => y.score - x.score)
     .slice(0, limit)
     .map((item) => item.scene);
 }
 
-function scenesToSources(scenes: SceneRow[], edges: EdgeWithEntity[]): SourceCard[] {
-  const cards = new Map<string, SourceCard>();
-  for (const scene of scenes) {
-    cards.set(cardKey(scene.episode_label, scene.scene_number), {
-      episode_label: scene.episode_label,
-      scene_number: scene.scene_number,
-      heading: scene.heading,
-      snippet: scene.content.slice(0, 280),
-      scene_id: scene.id,
+function mergeScenes(a: SceneRow[], b: SceneRow[], limit: number): SceneRow[] {
+  const scores = new Map<number, { scene: SceneRow; score: number }>();
+  for (const list of [a, b]) {
+    list.forEach((scene, index) => {
+      const current = scores.get(scene.id) ?? { scene, score: 0 };
+      current.score += 1 / (index + 1);
+      scores.set(scene.id, current);
     });
   }
-  for (const edge of edges) {
-    const key = cardKey(edge.episode_label, edge.scene_number);
-    if (cards.has(key)) continue;
-    cards.set(key, {
-      episode_label: edge.episode_label,
-      scene_number: edge.scene_number,
-      heading: `${edge.entity_name} ${edge.relation}`,
-      snippet: edge.quote || edge.target_text,
-      scene_id: edge.scene_id ?? 0,
-    });
-  }
-  return [...cards.values()];
-}
-
-function cardKey(episode: string, scene: number) {
-  return `${episode}::${scene}`;
+  return [...scores.values()]
+    .sort((x, y) => y.score - x.score)
+    .slice(0, limit)
+    .map((item) => item.scene);
 }
 
 function cosine(a: number[], b: number[]): number {
@@ -123,8 +140,4 @@ function cosine(a: number[], b: number[]): number {
   }
   const denom = Math.sqrt(na) * Math.sqrt(nb);
   return denom === 0 ? 0 : dot / denom;
-}
-
-export function formatCitation(episode: string, scene: number): string {
-  return `[${episode} / Scene ${scene}]`;
 }

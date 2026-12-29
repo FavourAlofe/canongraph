@@ -1,153 +1,292 @@
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { isDemo } from "./demo";
+import { migrate } from "./migrate";
+import { containsPhrase, isJunkName, keywords } from "./names";
+import { joinShortNames } from "./tidy";
 import type {
-  DocumentRow,
+  AskResponse,
+  DocKind,
+  DocumentSummary,
   EdgeRow,
   EntityRow,
   EntityType,
+  ProjectRow,
+  ProjectWithDocs,
   SceneRow,
 } from "./types";
 
 const DATA_DIR = process.env.DATA_DIR?.trim() || path.join(process.cwd(), "data");
 const DB_PATH = path.join(DATA_DIR, "canongraph.db");
 
-type GlobalDb = typeof globalThis & { __canongraphDb?: Database.Database };
+// The version in the key makes a running dev server reopen after a schema change.
+type GlobalDb = typeof globalThis & { __canongraphDbV3?: Database.Database };
+
+const DEMO_DB_PATH = path.join(process.cwd(), "demo", "demo.db");
 
 function openDb(): Database.Database {
+  // The demo never opens the writer's database, only the bundled sample.
+  if (isDemo()) return new Database(DEMO_DB_PATH, { readonly: true, fileMustExist: true });
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const db = new Database(DB_PATH);
   db.pragma("journal_mode = WAL");
+  db.pragma("busy_timeout = 5000");
   db.pragma("foreign_keys = ON");
   migrate(db);
   return db;
 }
 
-function migrate(db: Database.Database) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS documents (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      filename TEXT,
-      episode_label TEXT NOT NULL,
-      kind TEXT NOT NULL DEFAULT 'script',
-      raw_text TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS scenes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-      episode_label TEXT NOT NULL,
-      scene_number INTEGER NOT NULL,
-      heading TEXT NOT NULL,
-      content TEXT NOT NULL,
-      embedding_json TEXT
-    );
-
-    CREATE VIRTUAL TABLE IF NOT EXISTS scenes_fts USING fts5(
-      heading,
-      content,
-      episode_label,
-      tokenize = 'porter'
-    );
-
-    CREATE TABLE IF NOT EXISTS entities (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      type TEXT NOT NULL CHECK (type IN ('CHARACTER','COSTUME','PROP','LOCATION','FACTION','ATMOSPHERE'))
-    );
-
-    CREATE UNIQUE INDEX IF NOT EXISTS entities_name_type
-      ON entities (name COLLATE NOCASE, type);
-
-    CREATE TABLE IF NOT EXISTS edges (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      source_entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-      relation TEXT NOT NULL,
-      target_text TEXT NOT NULL,
-      episode_label TEXT NOT NULL,
-      scene_number INTEGER NOT NULL,
-      scene_id INTEGER REFERENCES scenes(id) ON DELETE SET NULL,
-      quote TEXT
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_scenes_doc ON scenes(doc_id);
-    CREATE INDEX IF NOT EXISTS idx_edges_entity ON edges(source_entity_id);
-    CREATE INDEX IF NOT EXISTS idx_edges_scene ON edges(scene_id);
-  `);
-}
-
 export function getDb(): Database.Database {
   const g = globalThis as GlobalDb;
-  if (!g.__canongraphDb) {
-    g.__canongraphDb = openDb();
+  if (!g.__canongraphDbV3) {
+    g.__canongraphDbV3 = openDb();
   }
-  return g.__canongraphDb;
+  return g.__canongraphDbV3;
 }
 
-export function listDocuments(): DocumentRow[] {
+/** Which scripts a question is allowed to look at. */
+export type Scope = {
+  projectIds: number[];
+  /** False means only the newest draft of each episode counts as canon. */
+  allDrafts: boolean;
+};
+
+const IS_LATEST = `d.draft = (
+  SELECT MAX(x.draft) FROM documents x
+  WHERE x.project_id = d.project_id AND x.kind = d.kind
+    AND x.episode_label = d.episode_label COLLATE NOCASE)`;
+
+function inScope(scope: Scope): string {
+  const ids = scope.projectIds.map(() => "?").join(",") || "NULL";
+  return `d.project_id IN (${ids})${scope.allDrafts ? "" : ` AND ${IS_LATEST}`}`;
+}
+
+const SCENE_COLUMNS = `s.id, s.doc_id, d.project_id, p.name AS project_name, d.draft,
+  s.episode_label, s.scene_number, s.heading, s.content, s.embedding_json`;
+
+const EDGE_SELECT = `
+  SELECT e.id, e.source_entity_id, ent.name AS entity_name, ent.type AS entity_type,
+         e.relation, e.target_text, e.episode_label, e.scene_number, e.scene_id,
+         s.heading AS scene_heading, e.quote, d.project_id, p.name AS project_name, d.draft
+  FROM edges e
+  JOIN entities ent ON ent.id = e.source_entity_id
+  JOIN scenes s ON s.id = e.scene_id
+  JOIN documents d ON d.id = s.doc_id
+  JOIN projects p ON p.id = d.project_id`;
+
+type StoryPosition = Pick<
+  EdgeRow,
+  "project_name" | "episode_label" | "draft" | "scene_number" | "id"
+>;
+
+/** Sorts S01E2 before S01E10, which plain text sorting gets wrong. */
+export function byStoryOrder(a: StoryPosition, b: StoryPosition): number {
+  return (
+    a.project_name.localeCompare(b.project_name) ||
+    a.episode_label.localeCompare(b.episode_label, undefined, { numeric: true }) ||
+    a.draft - b.draft ||
+    a.scene_number - b.scene_number ||
+    a.id - b.id
+  );
+}
+
+/** Answers to the suggested questions, saved when the demo file is built. */
+export function findSavedAnswer(question: string): AskResponse | null {
+  const row = getDb()
+    .prepare(`SELECT response_json FROM saved_answers WHERE question = ? COLLATE NOCASE`)
+    .get(question.trim()) as { response_json: string } | undefined;
+  return row ? (JSON.parse(row.response_json) as AskResponse) : null;
+}
+
+// ---------- Projects ----------
+
+export function getProject(id: number): ProjectRow | undefined {
+  return getDb()
+    .prepare(`SELECT id, name, universe FROM projects WHERE id = ?`)
+    .get(id) as ProjectRow | undefined;
+}
+
+export function listProjects(): ProjectWithDocs[] {
+  const db = getDb();
+  const projects = db
+    .prepare(`SELECT id, name, universe FROM projects ORDER BY name COLLATE NOCASE`)
+    .all() as ProjectRow[];
+  const docs = db
+    .prepare(
+      `SELECT d.id, d.project_id, d.title, d.filename, d.episode_label, d.kind, d.draft,
+              (${IS_LATEST}) AS is_latest
+       FROM documents d`,
+    )
+    .all() as DocumentSummary[];
+  docs.sort(
+    (a, b) =>
+      a.episode_label.localeCompare(b.episode_label, undefined, { numeric: true }) ||
+      b.draft - a.draft,
+  );
+  return projects.map((project) => ({
+    ...project,
+    docs: docs.filter((doc) => doc.project_id === project.id),
+  }));
+}
+
+export function findOrCreateProject(name: string): ProjectRow {
+  const db = getDb();
+  const trimmed = name.trim();
+  if (!trimmed) throw new Error("Project name is required.");
+  const existing = db
+    .prepare(`SELECT id, name, universe FROM projects WHERE name = ? COLLATE NOCASE`)
+    .get(trimmed) as ProjectRow | undefined;
+  if (existing) return existing;
+  const result = db.prepare(`INSERT INTO projects (name) VALUES (?)`).run(trimmed);
+  return { id: Number(result.lastInsertRowid), name: trimmed, universe: null };
+}
+
+export function setProjectUniverse(id: number, universe: string | null) {
+  getDb()
+    .prepare(`UPDATE projects SET universe = ? WHERE id = ?`)
+    .run(universe?.trim() || null, id);
+}
+
+/** The project itself, plus every project that shares its universe. */
+export function universeProjects(project: ProjectRow): ProjectRow[] {
+  if (!project.universe) return [project];
   return getDb()
     .prepare(
-      `SELECT id, title, filename, episode_label, kind, raw_text, created_at
-       FROM documents ORDER BY id DESC`,
+      `SELECT id, name, universe FROM projects
+       WHERE universe = ? COLLATE NOCASE ORDER BY name COLLATE NOCASE`,
     )
-    .all() as DocumentRow[];
+    .all(project.universe) as ProjectRow[];
 }
 
-export function getStats() {
+export function deleteProject(id: number) {
   const db = getDb();
-  const documents = (
-    db.prepare(`SELECT COUNT(*) AS n FROM documents`).get() as { n: number }
-  ).n;
-  const scenes = (
-    db.prepare(`SELECT COUNT(*) AS n FROM scenes`).get() as { n: number }
-  ).n;
-  const entities = (
-    db.prepare(`SELECT COUNT(*) AS n FROM entities`).get() as { n: number }
-  ).n;
-  const edges = (
-    db.prepare(`SELECT COUNT(*) AS n FROM edges`).get() as { n: number }
-  ).n;
-  return { documents, scenes, entities, edges };
+  db.transaction(() => {
+    const docs = db
+      .prepare(`SELECT id FROM documents WHERE project_id = ?`)
+      .all(id) as { id: number }[];
+    docs.forEach((doc) => removeDocumentRows(db, doc.id));
+    db.prepare(`DELETE FROM entities WHERE project_id = ?`).run(id);
+    db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
+  })();
 }
 
+// ---------- Documents and scenes ----------
+
+export function findSameText(
+  projectId: number,
+  episodeLabel: string,
+  rawText: string,
+): { id: number; draft: number; facts: number } | undefined {
+  return getDb()
+    .prepare(
+      `SELECT d.id, d.draft,
+              (SELECT COUNT(*) FROM edges e JOIN scenes s ON s.id = e.scene_id
+               WHERE s.doc_id = d.id) AS facts
+       FROM documents d
+       WHERE d.project_id = ? AND d.episode_label = ? COLLATE NOCASE AND d.raw_text = ?`,
+    )
+    .get(projectId, episodeLabel, rawText) as
+    | { id: number; draft: number; facts: number }
+    | undefined;
+}
+
+export type NewScene = { sceneNumber: number; heading: string; content: string };
+
+/** Saves a script and its scenes together. A repeated label becomes the next draft. */
 export function insertDocument(input: {
+  projectId: number;
   title: string;
   filename: string | null;
   episodeLabel: string;
-  kind: "script" | "canon";
+  kind: DocKind;
   rawText: string;
-}): number {
-  const result = getDb()
-    .prepare(
-      `INSERT INTO documents (title, filename, episode_label, kind, raw_text)
-       VALUES (@title, @filename, @episodeLabel, @kind, @rawText)`,
-    )
-    .run(input);
-  return Number(result.lastInsertRowid);
+  scenes: NewScene[];
+}): { documentId: number; draft: number; sceneIds: number[] } {
+  const db = getDb();
+  return db.transaction(() => {
+    const { draft } = db
+      .prepare(
+        `SELECT COALESCE(MAX(draft), 0) + 1 AS draft FROM documents
+         WHERE project_id = ? AND episode_label = ? COLLATE NOCASE AND kind = ?`,
+      )
+      .get(input.projectId, input.episodeLabel, input.kind) as { draft: number };
+    const documentId = Number(
+      db
+        .prepare(
+          `INSERT INTO documents (project_id, title, filename, episode_label, kind, raw_text, draft)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.projectId,
+          input.title,
+          input.filename,
+          input.episodeLabel,
+          input.kind,
+          input.rawText,
+          draft,
+        ).lastInsertRowid,
+    );
+    const addScene = db.prepare(
+      `INSERT INTO scenes (doc_id, episode_label, scene_number, heading, content)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    const addToIndex = db.prepare(
+      `INSERT INTO scenes_fts (rowid, heading, content, episode_label) VALUES (?, ?, ?, ?)`,
+    );
+    const sceneIds = input.scenes.map((scene) => {
+      const id = Number(
+        addScene.run(
+          documentId,
+          input.episodeLabel,
+          scene.sceneNumber,
+          scene.heading,
+          scene.content,
+        ).lastInsertRowid,
+      );
+      addToIndex.run(id, scene.heading, scene.content, input.episodeLabel);
+      return id;
+    });
+    return { documentId, draft, sceneIds };
+  })();
 }
 
-export function insertScene(input: {
-  docId: number;
-  episodeLabel: string;
-  sceneNumber: number;
-  heading: string;
-  content: string;
-}): number {
+function removeDocumentRows(db: Database.Database, id: number) {
+  const scenes = `SELECT id FROM scenes WHERE doc_id = ?`;
+  db.prepare(`DELETE FROM edges WHERE scene_id IN (${scenes})`).run(id);
+  db.prepare(`DELETE FROM scenes_fts WHERE rowid IN (${scenes})`).run(id);
+  db.prepare(`DELETE FROM documents WHERE id = ?`).run(id);
+}
+
+export function deleteDocument(id: number): boolean {
   const db = getDb();
-  const result = db
-    .prepare(
-      `INSERT INTO scenes (doc_id, episode_label, scene_number, heading, content)
-       VALUES (@docId, @episodeLabel, @sceneNumber, @heading, @content)`,
+  return db.transaction(() => {
+    const doc = db
+      .prepare(`SELECT project_id FROM documents WHERE id = ?`)
+      .get(id) as { project_id: number } | undefined;
+    if (!doc) return false;
+    removeDocumentRows(db, id);
+
+    // Drop entities that no remaining script in the project mentions.
+    const remaining = (
+      db
+        .prepare(`SELECT raw_text FROM documents WHERE project_id = ?`)
+        .all(doc.project_id) as { raw_text: string }[]
     )
-    .run(input);
-  const id = Number(result.lastInsertRowid);
-  db.prepare(
-    `INSERT INTO scenes_fts (rowid, heading, content, episode_label)
-     VALUES (?, ?, ?, ?)`,
-  ).run(id, input.heading, input.content, input.episodeLabel);
-  return id;
+      .map((row) => row.raw_text)
+      .join("\n");
+    const unused = db
+      .prepare(
+        `SELECT id, name FROM entities ent WHERE project_id = ?
+         AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.source_entity_id = ent.id)`,
+      )
+      .all(doc.project_id) as { id: number; name: string }[];
+    const drop = db.prepare(`DELETE FROM entities WHERE id = ?`);
+    unused
+      .filter((entity) => !containsPhrase(remaining, entity.name))
+      .forEach((entity) => drop.run(entity.id));
+    return true;
+  })();
 }
 
 export function updateSceneEmbedding(sceneId: number, embedding: number[]) {
@@ -156,37 +295,60 @@ export function updateSceneEmbedding(sceneId: number, embedding: number[]) {
     .run(JSON.stringify(embedding), sceneId);
 }
 
-export function listScenes(): SceneRow[] {
+export function listScenes(scope: Scope): SceneRow[] {
   return getDb()
     .prepare(
-      `SELECT id, doc_id, episode_label, scene_number, heading, content, embedding_json
-       FROM scenes ORDER BY episode_label, scene_number, id`,
+      `SELECT ${SCENE_COLUMNS} FROM scenes s
+       JOIN documents d ON d.id = s.doc_id JOIN projects p ON p.id = d.project_id
+       WHERE ${inScope(scope)}`,
     )
-    .all() as SceneRow[];
+    .all(...scope.projectIds) as SceneRow[];
 }
 
-export function getScene(id: number): SceneRow | undefined {
+export function searchScenesFts(
+  question: string,
+  scope: Scope,
+  limit: number,
+): SceneRow[] {
+  const match = keywords(question)
+    .map((word) => `"${word}"`)
+    .join(" OR ");
+  if (!match) return [];
   return getDb()
     .prepare(
-      `SELECT id, doc_id, episode_label, scene_number, heading, content, embedding_json
-       FROM scenes WHERE id = ?`,
+      `SELECT ${SCENE_COLUMNS} FROM scenes_fts
+       JOIN scenes s ON s.id = scenes_fts.rowid
+       JOIN documents d ON d.id = s.doc_id JOIN projects p ON p.id = d.project_id
+       WHERE scenes_fts MATCH ? AND ${inScope(scope)}
+       ORDER BY rank LIMIT ?`,
     )
-    .get(id) as SceneRow | undefined;
+    .all(match, ...scope.projectIds, limit) as SceneRow[];
 }
 
-export function upsertEntity(name: string, type: EntityType): number {
+// ---------- Entities and facts ----------
+
+export function upsertEntity(
+  projectId: number,
+  name: string,
+  type: EntityType,
+): number {
   const db = getDb();
   const trimmed = name.trim();
   const existing = db
     .prepare(
-      `SELECT id FROM entities WHERE name = ? COLLATE NOCASE AND type = ?`,
+      `SELECT id FROM entities WHERE project_id = ? AND name = ? COLLATE NOCASE AND type = ?`,
     )
-    .get(trimmed, type) as { id: number } | undefined;
+    .get(projectId, trimmed, type) as { id: number } | undefined;
   if (existing) return existing.id;
   const result = db
-    .prepare(`INSERT INTO entities (name, type) VALUES (?, ?)`)
-    .run(trimmed, type);
+    .prepare(`INSERT INTO entities (project_id, name, type) VALUES (?, ?, ?)`)
+    .run(projectId, trimmed, type);
   return Number(result.lastInsertRowid);
+}
+
+export function tidyProject(projectId: number) {
+  const db = getDb();
+  db.transaction(() => joinShortNames(db, projectId))();
 }
 
 export function insertEdge(input: {
@@ -207,102 +369,76 @@ export function insertEdge(input: {
     .run(input);
 }
 
-export function listEntities(type?: EntityType): EntityRow[] {
-  if (type) {
-    return getDb()
-      .prepare(
-        `SELECT id, name, type FROM entities WHERE type = ? ORDER BY name COLLATE NOCASE`,
-      )
-      .all(type) as EntityRow[];
-  }
-  return getDb()
+export function listEntities(projectIds: number[], type?: EntityType): EntityRow[] {
+  if (projectIds.length === 0) return [];
+  const rows = getDb()
     .prepare(
-      `SELECT id, name, type FROM entities ORDER BY type, name COLLATE NOCASE`,
+      `SELECT id, project_id, name, type FROM entities
+       WHERE project_id IN (${projectIds.map(() => "?").join(",")})
+       ${type ? "AND type = ?" : ""}
+       ORDER BY type, name COLLATE NOCASE`,
     )
-    .all() as EntityRow[];
+    .all(...projectIds, ...(type ? [type] : [])) as EntityRow[];
+  return rows.filter((entity) => !isJunkName(entity.name));
 }
 
 export function getEntity(id: number): EntityRow | undefined {
   return getDb()
-    .prepare(`SELECT id, name, type FROM entities WHERE id = ?`)
+    .prepare(`SELECT id, project_id, name, type FROM entities WHERE id = ?`)
     .get(id) as EntityRow | undefined;
 }
 
-export type EdgeWithEntity = EdgeRow & {
-  entity_name: string;
-  entity_type: EntityType;
-};
-
-export function listEdgesForEntities(entityIds: number[]): EdgeWithEntity[] {
-  if (entityIds.length === 0) return [];
-  const placeholders = entityIds.map(() => "?").join(",");
-  return getDb()
-    .prepare(
-      `SELECT e.id, e.source_entity_id, e.relation, e.target_text, e.episode_label,
-              e.scene_number, e.scene_id, e.quote, ent.name AS entity_name, ent.type AS entity_type
-       FROM edges e
-       JOIN entities ent ON ent.id = e.source_entity_id
-       WHERE e.source_entity_id IN (${placeholders})
-       ORDER BY e.episode_label, e.scene_number, e.id`,
-    )
-    .all(...entityIds) as EdgeWithEntity[];
-}
-
-export function listEdgesForEntity(entityId: number): EdgeWithEntity[] {
-  return listEdgesForEntities([entityId]);
-}
-
-export function searchEdgesByKeyword(query: string, limit = 20): EdgeWithEntity[] {
-  const like = `%${query.trim()}%`;
-  return getDb()
-    .prepare(
-      `SELECT e.id, e.source_entity_id, e.relation, e.target_text, e.episode_label,
-              e.scene_number, e.scene_id, e.quote, ent.name AS entity_name, ent.type AS entity_type
-       FROM edges e
-       JOIN entities ent ON ent.id = e.source_entity_id
-       WHERE ent.name LIKE ? OR e.target_text LIKE ? OR e.quote LIKE ? OR e.relation LIKE ?
-       ORDER BY e.episode_label, e.scene_number, e.id
-       LIMIT ?`,
-    )
-    .all(like, like, like, like, limit) as EdgeWithEntity[];
-}
-
-export function searchScenesFts(query: string, limit = 8): SceneRow[] {
-  const fts = toFtsQuery(query);
-  if (!fts) return [];
-  try {
-    return getDb()
-      .prepare(
-        `SELECT s.id, s.doc_id, s.episode_label, s.scene_number, s.heading, s.content, s.embedding_json
-         FROM scenes_fts
-         JOIN scenes s ON s.id = scenes_fts.rowid
-         WHERE scenes_fts MATCH ?
-         ORDER BY rank
-         LIMIT ?`,
-      )
-      .all(fts, limit) as SceneRow[];
-  } catch {
-    return [];
-  }
-}
-
-export function toFtsQuery(query: string): string {
-  const tokens = query
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter((token) => token.length > 1);
-  if (tokens.length === 0) return "";
-  return tokens.map((token) => `"${token.replace(/"/g, "")}"`).join(" OR ");
-}
-
-export function resetCanon() {
+/**
+ * Facts about an entity. Facts are stored under the character involved, so for
+ * props, costumes, places and factions this also finds facts that mention them.
+ */
+export function listEdgesForEntity(entity: EntityRow, scope: Scope): EdgeRow[] {
   const db = getDb();
-  db.exec(`
-    DELETE FROM edges;
-    DELETE FROM entities;
-    DELETE FROM scenes_fts;
-    DELETE FROM scenes;
-    DELETE FROM documents;
-  `);
+  const own = db
+    .prepare(`${EDGE_SELECT} WHERE e.source_entity_id = ? AND ${inScope(scope)}`)
+    .all(entity.id, ...scope.projectIds) as EdgeRow[];
+  if (entity.type === "CHARACTER" || entity.type === "ATMOSPHERE") {
+    return own.sort(byStoryOrder);
+  }
+
+  const seen = new Set(own.map((edge) => edge.id));
+  const mentions = (
+    db
+      .prepare(`${EDGE_SELECT} WHERE ent.project_id = ? AND ${inScope(scope)}`)
+      .all(entity.project_id, ...scope.projectIds) as EdgeRow[]
+  ).filter((edge) => {
+    if (seen.has(edge.id)) return false;
+    const where = entity.type === "LOCATION" ? edge.scene_heading : "";
+    return containsPhrase(
+      `${edge.target_text} | ${edge.quote ?? ""} | ${where}`,
+      entity.name,
+    );
+  });
+  return [...own, ...mentions].sort(byStoryOrder);
+}
+
+/** Facts sharing at least two words with the question, or one if it has only one. */
+export function searchEdges(question: string, scope: Scope): EdgeRow[] {
+  const words = keywords(question);
+  if (words.length === 0) return [];
+  const needed = Math.min(2, words.length);
+  return (
+    getDb().prepare(`${EDGE_SELECT} WHERE ${inScope(scope)}`).all(...scope.projectIds) as EdgeRow[]
+  ).filter((edge) => {
+    const text = `${edge.entity_name} ${edge.target_text} ${edge.quote ?? ""}`;
+    return words.filter((word) => containsPhrase(text, word)).length >= needed;
+  });
+}
+
+export function getStats() {
+  const db = getDb();
+  const count = (table: string) =>
+    (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+  return {
+    projects: count("projects"),
+    documents: count("documents"),
+    scenes: count("scenes"),
+    entities: count("entities"),
+    edges: count("edges"),
+  };
 }

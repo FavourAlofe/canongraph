@@ -1,17 +1,21 @@
 "use client";
 
 import { FormEvent, useState } from "react";
-import { LoaderCircle, Sparkles } from "lucide-react";
+import { LoaderCircle, Sparkles, TriangleAlert } from "lucide-react";
+import SAMPLE_PROMPTS from "@/lib/demo-prompts.json";
 import type { AskResponse, SourceCard } from "@/lib/types";
 import { CanonShelf } from "./CanonShelf";
+import { useProjects } from "./ProjectProvider";
 
-const PROMPTS = [
-  "What was Mara wearing last episode?",
-  "What is the atmosphere of the population after the blackout?",
-  "Does Mara still have the brass compass in episode 2?",
+const GENERAL_PROMPTS = [
+  "What was each main character wearing when last seen?",
+  "Which props change hands, and who has them now?",
+  "What changed between drafts?",
 ];
 
 export function QaClient() {
+  const { demo, projects, selected, select, refresh } = useProjects();
+  const [includeUniverse, setIncludeUniverse] = useState(true);
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -19,9 +23,25 @@ export function QaClient() {
   const [result, setResult] = useState<AskResponse | null>(null);
   const [activeSource, setActiveSource] = useState<SourceCard | null>(null);
   const [seedMessage, setSeedMessage] = useState<string | null>(null);
-  const [statusKey, setStatusKey] = useState(0);
+
+  const linked =
+    selected?.universe && projects
+      ? projects.filter(
+          (project) =>
+            project.id !== selected.id &&
+            project.universe?.toLowerCase() === selected.universe?.toLowerCase(),
+        )
+      : [];
+  const isSample =
+    selected?.name.startsWith("The Last Signal") &&
+    selected.docs.some((doc) => doc.episode_label === "S01E03");
+  const prompts = demo || !selected || isSample ? SAMPLE_PROMPTS : GENERAL_PROMPTS;
 
   async function ask(nextQuestion: string) {
+    if (!selected) {
+      setError("Upload a script or load the sample first.");
+      return;
+    }
     setLoading(true);
     setError(null);
     setActiveSource(null);
@@ -29,7 +49,11 @@ export function QaClient() {
       const res = await fetch("/api/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: nextQuestion }),
+        body: JSON.stringify({
+          question: nextQuestion,
+          projectId: selected.id,
+          includeUniverse,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Question failed.");
@@ -62,9 +86,11 @@ export function QaClient() {
       setSeedMessage(
         warning
           ? `Loaded the sample pilot. ${warning}`
-          : "Loaded the sample sci-fi pilot: Episodes 1 and 2.",
+          : "The sample show is ready: three episodes and an early draft. Your own projects are unchanged.",
       );
-      setStatusKey((key) => key + 1);
+      await refresh();
+      select(data.projectId);
+      setResult(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load sample.");
     } finally {
@@ -74,7 +100,7 @@ export function QaClient() {
 
   return (
     <div>
-      <CanonShelf refreshKey={statusKey} />
+      <CanonShelf />
       <div className="mb-8 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="text-xs uppercase tracking-[0.22em] text-[var(--amber)]">
@@ -87,16 +113,24 @@ export function QaClient() {
             Continuity answers stay grounded in uploaded scripts and bibles, with
             Episode and Scene citations.
           </p>
+          {demo && (
+            <p className="mt-2 max-w-2xl text-sm text-[var(--amber)]">
+              You&apos;re exploring The Last Signal, a short sample show with a few
+              continuity errors planted in it. Uploads are off in this demo.
+            </p>
+          )}
         </div>
-        <button
-          type="button"
-          onClick={() => void loadSample()}
-          disabled={seeding}
-          className="inline-flex items-center justify-center gap-2 rounded-full bg-[var(--amber)] px-4 py-2 text-sm font-medium text-[#1a140c] disabled:opacity-60"
-        >
-          {seeding ? <LoaderCircle className="animate-spin" size={16} /> : <Sparkles size={16} />}
-          Load Sample Sci-Fi Pilot
-        </button>
+        {!demo && (
+          <button
+            type="button"
+            onClick={() => void loadSample()}
+            disabled={seeding}
+            className="inline-flex items-center justify-center gap-2 rounded-full bg-[var(--amber)] px-4 py-2 text-sm font-medium text-[#1a140c] disabled:opacity-60"
+          >
+            {seeding ? <LoaderCircle className="animate-spin" size={16} /> : <Sparkles size={16} />}
+            Load Sample Show
+          </button>
+        )}
       </div>
 
       {seedMessage && (
@@ -113,12 +147,24 @@ export function QaClient() {
           value={question}
           onChange={(event) => setQuestion(event.target.value)}
           rows={3}
-          placeholder="What was Mara wearing last episode?"
+          placeholder={prompts[0]}
           className="mt-2 w-full resize-none bg-transparent text-lg outline-none placeholder:text-[#6f6456]"
         />
+        {linked.length > 0 && (
+          <label className="mt-2 flex items-center gap-2 text-sm text-[var(--muted)]">
+            <input
+              type="checkbox"
+              checked={includeUniverse}
+              onChange={(event) => setIncludeUniverse(event.target.checked)}
+              className="accent-[var(--amber)]"
+            />
+            Also check the rest of the {selected?.universe} universe (
+            {linked.map((project) => project.name).join(", ")})
+          </label>
+        )}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap gap-2">
-            {PROMPTS.map((prompt) => (
+            {prompts.map((prompt) => (
               <button
                 key={prompt}
                 type="button"
@@ -155,6 +201,30 @@ export function QaClient() {
               Grounded answer
             </p>
             <p className="mt-3 whitespace-pre-wrap text-lg leading-8">{result.answer}</p>
+            {result.issues.length > 0 && (
+              <div className="mt-6 rounded-xl border border-[var(--amber-dim)] px-4 py-3">
+                <p className="flex items-center gap-2 text-sm font-medium text-[var(--amber)]">
+                  <TriangleAlert size={15} />
+                  Possible continuity errors
+                </p>
+                <ul className="mt-2 space-y-2 text-sm leading-6">
+                  {result.issues.map((item) => (
+                    <li key={item.issue}>
+                      {item.issue}{" "}
+                      <span className="text-[var(--muted)]">
+                        {item.citations
+                          .filter((citation) => !item.issue.includes(citation))
+                          .join(" ")}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <p className="mt-5 text-xs text-[var(--muted)]">
+              Checked {result.projectNames.join(", ")} ·{" "}
+              {result.comparedDrafts ? "all drafts" : "latest drafts only"}
+            </p>
           </article>
           <aside className="rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-5">
             <p className="text-xs uppercase tracking-[0.18em] text-[var(--muted)]">
@@ -162,17 +232,17 @@ export function QaClient() {
             </p>
             <div className="mt-3 flex flex-col gap-2">
               {result.sources.length === 0 && (
-                <p className="text-sm text-[var(--muted)]">No source cards.</p>
+                <p className="text-sm text-[var(--muted)]">No sources cited.</p>
               )}
               {result.sources.map((source) => (
                 <button
-                  key={`${source.episode_label}-${source.scene_number}-${source.scene_id}`}
+                  key={source.scene_id}
                   type="button"
                   onClick={() => setActiveSource(source)}
                   className="rounded-xl border border-[var(--line)] px-3 py-2 text-left hover:border-[var(--amber-dim)]"
                 >
                   <span className="text-sm text-[var(--amber)]">
-                    [{source.episode_label} • Sc {source.scene_number}]
+                    {source.citation}
                   </span>
                   <span className="mt-1 block text-xs text-[var(--muted)]">
                     {source.heading}

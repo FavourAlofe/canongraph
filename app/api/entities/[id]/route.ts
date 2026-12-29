@@ -17,6 +17,9 @@ export async function GET(
   }
   return Response.json({
     entity,
-    timeline: listEdgesForEntity(entityId),
+    timeline: listEdgesForEntity(entity, {
+      projectIds: [entity.project_id],
+      allDrafts: false,
+    }),
   });
 }

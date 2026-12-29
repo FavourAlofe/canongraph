@@ -40,6 +40,7 @@ export function userFacingAiError(error: unknown): string {
 
   if (
     blob.includes("insufficient_quota") ||
+    blob.includes("spend_limit_exceeded") ||
     blob.includes("credit_balance_exhausted") ||
     blob.includes("no credits") ||
     blob.includes("billing") ||

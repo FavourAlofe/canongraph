@@ -2,10 +2,15 @@
   "name": "canongraph",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "demo": "DEMO_MODE=1 next dev",
+    "demo:build": "node scripts/build-demo.mjs",
     "lint": "eslint"
   },
   "dependencies": {

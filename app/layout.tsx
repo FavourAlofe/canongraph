@@ -2,6 +2,8 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { Fraunces, Geist_Mono, Outfit } from "next/font/google";
 import { AppNav } from "@/components/AppNav";
+import { ProjectProvider } from "@/components/ProjectProvider";
+import { isDemo } from "@/lib/demo";
 import "./globals.css";
 
 const outfit = Outfit({
@@ -30,15 +32,16 @@ export default function RootLayout({
 }: {
   children: ReactNode;
 }) {
+  const demo = isDemo();
   return (
     <html
       lang="en"
       className={`${outfit.variable} ${fraunces.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body className="min-h-full flex flex-col font-sans">
-        <AppNav />
+        <AppNav demo={demo} />
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-6">
-          {children}
+          <ProjectProvider demo={demo}>{children}</ProjectProvider>
         </main>
       </body>
     </html>

@@ -4,9 +4,11 @@ import { useEffect, useMemo, useState } from "react";
 import type { EntityRow, EntityType } from "@/lib/types";
 import { ENTITY_TYPES } from "@/lib/types";
 import { CanonShelf } from "./CanonShelf";
+import { useProjects } from "./ProjectProvider";
 
 type TimelineEdge = {
   id: number;
+  entity_name: string;
   relation: string;
   target_text: string;
   episode_label: string;
@@ -17,6 +19,17 @@ type TimelineEdge = {
 const FILTERS: Array<EntityType | "ALL"> = ["ALL", ...ENTITY_TYPES];
 
 export function ExplorerClient() {
+  const { selected: project } = useProjects();
+  // The key clears the open card when you switch projects.
+  return (
+    <div>
+      <CanonShelf />
+      <ProjectExplorer key={project?.id ?? 0} projectId={project?.id ?? null} />
+    </div>
+  );
+}
+
+function ProjectExplorer({ projectId }: { projectId: number | null }) {
   const [entities, setEntities] = useState<EntityRow[]>([]);
   const [filter, setFilter] = useState<EntityType | "ALL">("ALL");
   const [selected, setSelected] = useState<EntityRow | null>(null);
@@ -24,11 +37,12 @@ export function ExplorerClient() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch("/api/entities")
+    if (!projectId) return;
+    fetch(`/api/entities?projectId=${projectId}`)
       .then((res) => res.json())
       .then((data) => setEntities(data.entities ?? []))
       .catch(() => setError("Could not load entities."));
-  }, []);
+  }, [projectId]);
 
   const visible = useMemo(
     () =>
@@ -47,7 +61,6 @@ export function ExplorerClient() {
 
   return (
     <div>
-      <CanonShelf />
       <h1 className="font-serif text-4xl tracking-tight">Canon explorer</h1>
       <p className="mt-2 max-w-2xl text-[var(--muted)]">
         Browse characters, wardrobe, locations, and world atmosphere. Open any
@@ -74,7 +87,7 @@ export function ExplorerClient() {
       {error && <p className="mt-4 text-sm text-red-300">{error}</p>}
 
       <div className="mt-6 grid gap-6 lg:grid-cols-[1.1fr_0.9fr]">
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid content-start gap-3 sm:grid-cols-2">
           {visible.length === 0 && (
             <p className="text-sm text-[var(--muted)]">
               No entities yet. Upload a script or load the sample pilot.
@@ -113,7 +126,7 @@ export function ExplorerClient() {
               <h2 className="mt-1 font-serif text-2xl">{selected.name}</h2>
               <ol className="mt-4 space-y-3">
                 {timeline.length === 0 && (
-                  <li className="text-sm text-[var(--muted)]">No edges recorded.</li>
+                  <li className="text-sm text-[var(--muted)]">No facts recorded.</li>
                 )}
                 {timeline.map((edge) => (
                   <li
@@ -121,7 +134,9 @@ export function ExplorerClient() {
                     className="rounded-xl border border-[var(--line)] px-3 py-3"
                   >
                     <p className="text-xs text-[var(--amber)]">
-                      [{edge.episode_label} • Sc {edge.scene_number}] {edge.relation}
+                      [{edge.episode_label} • {edge.scene_number === 0 ? "Opening" : `Sc ${edge.scene_number}`}]{" "}
+                      {edge.entity_name !== selected.name && `${edge.entity_name} `}
+                      {edge.relation.replace("_", " ")}
                     </p>
                     <p className="mt-1 text-sm">{edge.target_text}</p>
                     {edge.quote && (
